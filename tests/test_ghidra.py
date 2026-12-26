@@ -81,6 +81,27 @@ class GhidraTest(unittest.TestCase):
             ghidra.decompile(self.root, self.source, self.root / "timeout")
         stop.assert_called_once_with(worker)
 
+    def test_uninitialized_external_references_are_not_executable_functions(self):
+        program, decompiler = Mock(), Mock()
+        items = [Mock() for _ in range(3)]
+        program.getFunctionManager.return_value.getFunctions.return_value = items
+        blocks = []
+        for index, (external, initialized) in enumerate([(True, False), (True, True), (False, False)]):
+            items[index].getName.return_value = "same_name"
+            items[index].getEntryPoint.return_value = index
+            block = Mock()
+            block.isExternalBlock.return_value = external
+            block.isInitialized.return_value = initialized
+            blocks.append(block)
+        program.getMemory.return_value.getBlock.side_effect = blocks
+        decompiler.decompileFunction.return_value = None
+        self.output.mkdir()
+        result = ghidra._export(program, decompiler, None, self.output)
+        self.assertEqual([r["address"] for r in result["externalReferences"]], ["0"])
+        self.assertEqual([r["address"] for r in result["functions"]], ["1", "2"])
+        self.assertTrue(all(r["error"] for r in result["functions"]))
+        self.assertEqual(decompiler.decompileFunction.call_count, 2)
+
     def test_per_function_errors_preserve_later_success(self):
         program, decompiler = Mock(), Mock()
         timeout, empty, success = Mock(), Mock(), Mock()

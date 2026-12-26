@@ -134,6 +134,23 @@ class Workflow(unittest.TestCase):
         self.cli("verify", self.apk, self.port, rc=rc)
         return read(sorted((self.case / "rounds").glob("round-*/summary.json"))[-1])
 
+    def test_unfinished_source_census_keeps_ids_without_certifying_them(self):
+        self.prepare()
+        path = self.case / "baseline.json"
+        data = read(path)
+        draft = dict(id="unseen", domain="input", source="table/7", fields={})
+        save(path, dict(data, complete=False, units=data["units"] + [draft]))
+        first = self.verify()
+        self.assertEqual(first["verdict"], "BLOCKED")
+        self.assertIn("unseen", first["discovered"])
+        self.assertNotIn("unseen", first["baseline"])
+        save(path, data)
+        self.assertEqual(self.verify()["omitted"], ["unseen"])
+        self.assertEqual(self.verify()["verdict"], "BLOCKED")
+        draft.update(fields={"button":"bool"})
+        save(path, dict(data, complete=False, units=data["units"] + [draft]))
+        self.assertEqual(self.verify()["omitted"], [])
+
     def test_replay_all_persist_failure_reopen_and_fix(self):
         self.prepare()
         for run in self.runs:

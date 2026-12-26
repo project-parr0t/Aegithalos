@@ -101,13 +101,20 @@ def _function(decompiler, function, monitor):
 
 
 def _export(program, decompiler, monitor, output):
-    rows = []
+    rows, imports = [], []
+    memory = program.getMemory()
     with (output / "functions.c").open("xb") as stream:
         for function in program.getFunctionManager().getFunctions(True):
-            if len(rows) >= _MAX_FUNCTIONS:
+            if len(rows) + len(imports) >= _MAX_FUNCTIONS:
                 raise ValueError("Ghidra function limit exceeded")
             row = dict(name=str(function.getName()), address=str(function.getEntryPoint()),
                        offset=None, size=0, error=None)
+            # The ELF loader can allocate synthetic addresses for unresolved imports.
+            # Real executable thunks still have bytes and must be decompiled.
+            block = memory.getBlock(function.getEntryPoint())
+            if block is not None and block.isExternalBlock() and not block.isInitialized():
+                imports.append(dict(name=row["name"], address=row["address"], block=str(block.getName())))
+                continue
             rows.append(row)
             try:
                 code, warning = _function(decompiler, function, monitor)
@@ -121,7 +128,7 @@ def _export(program, decompiler, monitor, output):
                 row["warning"] = warning
             stream.write(code)
     return dict(sha256=program.getExecutableSHA256(), language=str(program.getLanguageID()),
-                functions=rows)
+                functions=rows, externalReferences=imports)
 
 
 def _worker(install, binary, output):
