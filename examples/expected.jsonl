@@ -1,0 +1,8 @@
+{"tick":0,"input":"NONE","state":{"x":0,"attackTicks":0},"events":[],"coverage":[]}
+{"tick":1,"input":"RIGHT","state":{"x":1,"attackTicks":0},"events":[],"coverage":["move"]}
+{"tick":2,"input":"ATTACK","state":{"x":1,"attackTicks":2},"events":["ATTACK"],"coverage":["attack"]}
+{"tick":3,"input":"ATTACK","state":{"x":1,"attackTicks":1},"events":[],"coverage":[]}
+{"tick":4,"input":"LEFT","state":{"x":0,"attackTicks":0},"events":["ATTACK_END"],"coverage":["move"]}
+{"tick":5,"input":"ATTACK","state":{"x":0,"attackTicks":2},"events":["ATTACK"],"coverage":["attack"]}
+{"tick":6,"input":"NONE","state":{"x":0,"attackTicks":1},"events":[],"coverage":[]}
+{"tick":7,"input":"NONE","state":{"x":0,"attackTicks":0},"events":["ATTACK_END"],"coverage":[]}

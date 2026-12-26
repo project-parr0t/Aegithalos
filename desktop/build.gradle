@@ -1,0 +1,25 @@
+plugins { id 'application' }
+version = '0.1.0'
+repositories { mavenCentral() }
+java { toolchain { languageVersion = JavaLanguageVersion.of(21) } }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+dependencies {
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.20.1'
+    ['lwjgl', 'lwjgl-glfw', 'lwjgl-opengl'].each { lib ->
+        implementation "org.lwjgl:${lib}:3.3.3"
+        ['windows', 'linux', 'linux-arm64', 'macos', 'macos-arm64'].each { platform ->
+            runtimeOnly "org.lwjgl:${lib}:3.3.3:natives-${platform}"
+        }
+    }
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.11.3'
+}
+application {
+    mainClass = 'dev.aegithalos.desktop.Desktop'
+    applicationDefaultJvmArgs = ['-Dfile.encoding=UTF-8']
+}
+test { useJUnitPlatform() }
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
