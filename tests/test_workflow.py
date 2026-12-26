@@ -134,6 +134,19 @@ class Workflow(unittest.TestCase):
         self.cli("verify", self.apk, self.port, rc=rc)
         return read(sorted((self.case / "rounds").glob("round-*/summary.json"))[-1])
 
+    def test_pending_packet_is_present_but_never_accepted(self):
+        self.prepare()
+        path = self.case / "workers" / "extra-rhythm.json"
+        packet = read(path)
+        save(path, dict(packet, reviewed=False))
+        result = self.verify()
+        self.assertEqual(result["verdict"], "BLOCKED")
+        self.assertIn("extra-rhythm Pending review", result["errors"])
+        self.assertNotIn("Missing inventory extra-rhythm/hit", result["errors"])
+        self.assertEqual(result["inventory"]["extra-rhythm"], ["hit"])
+        save(path, dict(packet, reviewed=False, items=[]))
+        self.assertIn("Missing inventory extra-rhythm/hit", self.verify()["errors"])
+
     def test_unfinished_source_census_keeps_ids_without_certifying_them(self):
         self.prepare()
         path = self.case / "baseline.json"

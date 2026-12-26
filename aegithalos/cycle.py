@@ -307,21 +307,28 @@ class Cycle:
             self.errors.append("No runtime inventory")
         # Preserve prior obligations, including items from failed and pending review packets.
         locked = previous.get("inventory", {})
+        submitted = {}
         for lane, packet in self.packets.items():
+            submitted[lane] = set()
             ids = locked.setdefault(lane, [])
             known = set(ids)
             values = packet.get("items")
             if type(values) is list:
                 for item in values:
                     code = item.get("id") if type(item) is dict else None
-                    if type(code) is str and code.strip() and code not in known:
-                        known.add(code)
-                        ids.append(code)
+                    if type(code) is str and code.strip():
+                        submitted[lane].add(code)
+                        if code not in known:
+                            known.add(code)
+                            ids.append(code)
         for lane, codes in locked.items():
             if lane not in self.packets:
                 self.errors.append(f"Removed domain {lane}")
+            # Track presence separately from acceptance. Unreviewed or invalid
+            # packets still block in check_lane, even if every ID is present.
+            present = submitted.get(lane, set())
             for code in codes:
-                if self.inventory.get(code) != lane:
+                if code not in present:
                     self.errors.append(f"Missing inventory {lane}/{code}")
         scenarios = previous.get("scenarios", {})
         for key, baseline in self.scenarios.items():
