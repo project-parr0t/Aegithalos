@@ -76,6 +76,10 @@ def bundle(skill):
         file = main.parent / name
         require(file.stat().st_size > 0, f"Empty skill file: {name}")
         pins[name] = digest(file)
+    for name in ("enforce_trustworthy_worker.py", "evidence_gate.py"):
+        hook = main.parents[2]/"hooks"/name if len(main.parents) > 2 else None
+        if hook and hook.is_file():
+            pins["hook" if name.startswith("enforce") else "gate"] = digest(hook)
     return pins
 
 
@@ -135,7 +139,10 @@ def resume(root):
     enabled, path = cfg.get("trustworthy"), cfg.get("skill")
     require(type(cfg.get("schema")) is int and cfg["schema"] == 1 and type(enabled) is bool
             and type(path) is str and enabled == bool(path), "Unsupported or inconsistent case schema")
-    require(cfg.get("pins") == (bundle(path) if enabled else {}), "Skill changed. Review before reinitializing.")
+    pins = bundle(path) if enabled else {}
+    if enabled and "hook" not in cfg.get("pins", {}) and not (root/"history.json").exists():
+        pins = {k:pins[k] for k in REFERENCES}  # migration from old three-file bundles
+    require(cfg.get("pins") == pins, "Skill changed. Restore the pinned copy and migrate with continue-case.")
     return Case(root.resolve(), enabled, path)
 
 
@@ -165,7 +172,9 @@ def register(case, source, mode):
     else:
         quarantine.audit(source, audit)
     require(text(read(audit), "sha256") == key == digest(source), "Source changed")
-    write(receipt, dict(mode=mode, sourceSha256=key, auditSha256=digest(audit)))
+    write(receipt, dict(mode=mode, sourceSha256=key, auditSha256=digest(audit), historyRequired=True))
+    from .history import initialize
+    initialize(case)
     print(key)
 
 
@@ -195,7 +204,7 @@ def packet(case, lane, task):
 
 원본과 포트의 직접 호출부부터 하위 구현까지 확인한다. 변경 파일의 소유권은 {lane}.json 및 담당 증거로 제한한다.
 누락, 불일치, 미도달과 재현 입력을 포함한다. 독립 검토자가 실제 증거를 확인할 때까지 reviewed는 false다.
-재개 시 모든 회차의 회귀 목록과 최신 next.md를 읽고 최초 분기점 및 같은 원인을 공유하는 기능을 점검한다.
+원문 지시와 contract.json의 입력, 결과, 소비자, 부작용을 연결하여 검사한다. 정적 열거와 실제 비교를 구분한다.\n재개 시 모든 회차의 회귀 목록과 최신 next.md를 읽고 최초 분기점 및 같은 원인을 공유하는 기능을 점검한다.
 """
     fresh(folder / f"{lane}.md").write_text(brief, encoding="utf-8")
     write(folder / f"{lane}.json", dict(domain=lane, sourceSha256=source, portSha256="",
@@ -209,6 +218,7 @@ def plan(case):
     runs = fresh(case.root / "runs.json")
     baseline = fresh(case.root / "baseline.json")
     (case.root / "workers").mkdir()
+    write(case.root/"contract.json", dict(schema=1, directives={}, journeys={}))
     write(baseline, dict(sourceSha256=key, enumerator="", reviewer="", complete=False,
                          evidence="", evidenceSha256="", analysis={},
                          units=[dict(id="", domain="", source="", fields={})]))

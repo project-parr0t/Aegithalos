@@ -50,6 +50,11 @@ def parser():
     add("play", "빌드된 예제 게임에서 입력 재생", "inputs", "output").add_argument("--show", action="store_true")
     add("compare", "두 독립 추적 파일 대조", "original", "pc", "output")
     add("verify", "전체 검증 한 회차와 다음 작업 생성", "source", "port")
+    carry = add("continue-case", "이전 회차와 원본 의무를 유지해 작업을 이전합니다", "destination")
+    carry.add_argument("--prior", type=Path, action="append", default=[])
+    carry.add_argument("--skill", type=Path)
+    gate = add("release", "독립 승인과 최신 증거를 확인하고 검증한 파일만 내보냅니다", "source", "port", "destination")
+    gate.add_argument("--trust-hook", type=Path)
     return cli
 
 
@@ -99,6 +104,12 @@ def main(args=None):
             ok = parity.compare(a.original, a.pc, ws.fresh(a.output))
             print("TRACE_MATCH" if ok else "TRACE_MISMATCH")
             return 0 if ok else 1
+        case "continue-case":
+            from .history import carry
+            carry(case, a.destination, a.prior, a.skill)
+        case "release":
+            from .assurance import release
+            release(case, a.source, a.port, a.destination, a.trust_hook)
         case "verify":
             return 0 if Cycle(case, a.source, a.port).verify() else 1
     return 0
@@ -107,6 +118,6 @@ def main(args=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, TypeError, EOFError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, EOFError, subprocess.SubprocessError) as error:
         print(f"ERROR {error}", file=sys.stderr)
         sys.exit(2)

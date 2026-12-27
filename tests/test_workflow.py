@@ -108,6 +108,14 @@ class Workflow(unittest.TestCase):
             save(file, data)
         save(self.case / "baseline.json", dict(base, sourceSha256=digest(self.apk), enumerator="source",
                                              complete=True, analysis={}, units=units))
+        save(self.case/"contract.json", dict(schema=1,
+             directives={"D":dict(instruction="Keep the input and hit result", domains=["extra-rhythm"], journeys=["0"])},
+             journeys={"0":dict(initial="boot", steps=[dict(input="TAP", unit="hit", event="hit")])}))
+        with (self.case/"source-index.jsonl").open("w",encoding="utf8") as index:
+            print(json.dumps(dict(sourceSha256=digest(self.apk), enumerator="independent-probe")),file=index)
+            for name in ("hit", "provenance", "isolation"):
+                lane = "extra-rhythm" if name == "hit" else name
+                print(json.dumps(dict(id=name,domain=lane,source="spec/"+name)), file=index)
         self.frames = ('{"tick":0,"input":"START","state":{"score":0},"events":[],"coverage":[]}\n'
                        '{"tick":1,"input":"TAP","state":{"score":1},"events":["hit"],"coverage":["hit"]}\n')
         self.runs = []
@@ -127,12 +135,48 @@ class Workflow(unittest.TestCase):
                 receipt = self.case / (data["file"] + ".receipt")
                 save(receipt, dict(side=side, captureId=data["captureId"], scenario=run["scenario"],
                                    buildSha256=digest(self.port if side == "pc" else self.apk),
-                                   seed=run["seed"], environment=run["environment"], traceSha256=data["sha256"]))
+                                   seed=run["seed"], environment=run["environment"], traceSha256=data["sha256"],
+                                   ticks=len((self.case/data["file"]).read_bytes().splitlines())))
                 data.update(receipt=receipt.name, receiptSha256=digest(receipt))
         save(self.case / "runs.json", dict(schema=1, sourceSha256=digest(self.apk), portSha256=digest(self.port),
                                            runs=self.runs))
         self.cli("verify", self.apk, self.port, rc=rc)
         return read(sorted((self.case / "rounds").glob("round-*/summary.json"))[-1])
+
+    def test_zero_step_and_malformed_contract_do_not_lock_bad_data(self):
+        self.prepare()
+        file = self.case/"contract.json"
+        doc = read(file)
+        step = doc["journeys"]["0"]["steps"].pop()
+        save(file,doc)
+        self.assertIn("No input/output",str(self.verify()["errors"]))
+        doc["journeys"]["0"]["steps"].append(step)
+        doc["journeys"]["0"]["initialState"] = {"score": 7}
+        save(file,doc)
+        self.assertIn("wrong initialState",str(self.verify()["errors"]))
+
+    def test_lost_previous_proof_is_not_a_fresh_pair(self):
+        self.prepare()
+        self.verify()
+        (self.case/"pc-0.jsonl").unlink()
+        self.rotate()
+        self.assertIn("Previous proof lost",str(self.verify()["errors"]))
+
+    def test_independent_catalog_catches_unsubmitted_and_untyped_obligations(self):
+        self.prepare()
+        path = self.case/"source-index.jsonl"
+        with path.open("a") as fp:
+            print(json.dumps(dict(id="clip", domain="ui",source="spec/clip")),file=fp)
+        self.assertIn("Independent census mismatch", str(self.verify()["errors"]))
+        path.unlink()
+        self.assertIn("clip",self.verify()["omitted"])
+
+    def test_empty_decompiler_output_is_not_success(self):
+        self.prepare()
+        job = self.case/"analysis/jadx-empty"
+        job.mkdir(parents=True)
+        save(job/"result.json",dict(status="REVIEW_REQUIRED"))
+        self.assertIn("index.json",str(self.verify()["errors"]))
 
     def test_pending_packet_is_present_but_never_accepted(self):
         self.prepare()
@@ -181,11 +225,17 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.verify()["verdict"], "REPLAY_REQUIRED")
         for run in self.runs:
             run["pc"]["captureId"] += "-fresh"
-        self.assertEqual(self.verify()["verdict"], "REPLAY_REQUIRED")
+        # Changing a receipt in place destroys the previous round's proof.
+        changed = self.verify()
+        self.assertEqual(changed["verdict"], "BLOCKED")
+        self.assertIn("Previous proof lost or changed", str(changed["errors"]))
         for run in self.runs:
             run["pc"]["captureId"] += "-actual"
             run["pc"]["file"] += "-actual"
             (self.case / run["pc"]["file"]).write_text(self.frames, encoding="utf-8")
+        # A reused first capture must not seed the pair. Two genuine fresh submissions are needed.
+        self.assertEqual(self.verify()["verdict"], "REPLAY_REQUIRED")
+        self.rotate()
         self.assertEqual(self.verify(0)["verdict"], "DECLARED_SCOPE_MATCH")
         self.cli("issue", "extra-rhythm", "hit", "Tap missed on resume")
         self.assertIn("rootCause", str(self.verify()["errors"]))
@@ -303,6 +353,96 @@ class Workflow(unittest.TestCase):
         previous = self.verify()
         previous["baseline"]["hit"][2] = ["score"]
         save(self.case / "rounds/round-000001/summary.json", previous)
+        # Changing a sealed round must fail. Simulate an authentic pre-history installation
+        # separately by stripping the new format marker before explicit migration.
+        self.cli("verify", self.apk, self.port, rc=2)
+        receipt = read(self.case/"receipt.json")
+        receipt.pop("historyRequired")
+        save(self.case/"receipt.json",receipt)
+        (self.case/"history.json").unlink()
+        self.cli("continue-case", self.root/"migrated")
+        self.case = self.root/"migrated"
         migrated = self.verify()
         self.assertEqual(migrated["baseline"]["hit"][2], {"score":"int"})
         self.assertEqual(migrated["verdict"], "REPLAY_REQUIRED")
+
+    def rotate(self):
+        for run in self.runs:
+            pc = run["pc"]
+            pc["captureId"] += "-fresh"
+            pc["file"] += "-fresh"
+            (self.case/pc["file"]).write_text(self.frames, encoding="utf8")
+
+    def test_publish_is_distinct_from_pair_and_binds_evidence(self):
+        self.prepare()
+        target = self.root/"published.zip"
+        self.cli("release", self.apk, self.port, target, rc=2)
+        self.assertFalse(target.exists())
+        self.verify()
+        self.rotate()
+        self.verify(0)
+        self.cli("release", self.apk, self.port, target, rc=2)
+        self.assertFalse(target.exists())
+        report = self.case/"independent-review.txt"
+        report.write_text("Independent review of source census, captures and negative controls.", encoding="utf8")
+        save(self.case/"approval.json", dict(approved=True, reviewer="last",
+             sourceScope=True, captureIndependence=True, observerCompleteness=True, negativeControls=True,
+             sourceSha256=digest(self.apk), portSha256=digest(self.port), directives=["D"],
+             evidence=report.name, evidenceSha256=digest(report),
+             summarySha256=digest(self.case/"rounds/round-000002/summary.json")))
+        self.cli("release", self.apk, self.port, target)
+        self.assertEqual(digest(target), digest(self.port))
+        self.cli("release", self.apk, self.port, target, rc=2)
+        self.cli("issue","input","feedback","Failure after review")
+        late = self.root/"late.zip"
+        self.cli("release", self.apk, self.port, late, rc=2)
+        self.assertFalse(late.exists())
+
+    def test_history_loss_and_empty_directives_block(self):
+        self.prepare()
+        self.verify()
+        save(self.case/"contract.json",dict(schema=1,directives={},journeys={}))
+        self.assertIn("Empty directives", str(self.verify()["errors"]))
+        (self.case/"rounds").rename(self.case/"disconnected")
+        self.cli("verify",self.apk,self.port,rc=2)
+
+    def test_directive_action_must_happen_for_named_unit(self):
+        self.prepare()
+        ledger = read(self.case/"contract.json")
+        ledger["journeys"]["0"]["steps"][0]["event"] = "confirm"
+        save(self.case/"contract.json",ledger)
+        self.assertIn("missing ordered step",str(self.verify()["errors"]))
+
+    def test_unavailable_worker_does_not_drop_obligations(self):
+        self.prepare()
+        path = self.case/"workers/input.json"
+        path.rename(self.case/"lost.json")
+        f = self.case/"baseline.json"
+        b = read(f)
+        b["units"].append(dict(id="touch",domain="input",source="spec/touch",fields={"x":"int"}))
+        save(f,b)
+        self.assertIn("touch",self.verify()["discovered"])
+        b["units"].pop()
+        save(f,b)
+        self.assertIn("touch",self.verify()["omitted"])
+
+    def test_pc_failure_does_not_unfreeze_source(self):
+        self.prepare()
+        pc = self.runs[0]["pc"]
+        pc["sha256"] = "0" * 64
+        self.assertIn("0",self.verify()["scenarios"])
+        for side in ("original","pc"):
+            meta = self.runs[0][side]
+            path = self.case/meta["file"]
+            path.write_text(self.frames.replace("START","BEGIN"),encoding="utf8")
+            meta["sha256"] = digest(path)
+        self.assertIn("Unreviewed reference change",str(self.verify()["errors"]))
+
+    def test_original_files_cannot_become_pc_files(self):
+        self.prepare()
+        self.verify()
+        old = self.runs[0]["original"]
+        new = dict(old, file="original-new", captureId="o-new")
+        (self.case/new["file"]).write_text(self.frames,encoding="utf8")
+        self.runs[0].update(original=new,pc=old)
+        self.assertIn("changed side",str(self.verify()["errors"]))

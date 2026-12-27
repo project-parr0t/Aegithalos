@@ -130,6 +130,8 @@ python -m aegithalos issue ../case input pad_release "두 방향키 중 하나�
 
 ### 4. 전체 검증과 재검증
 
+먼저 [전수 검증 절차와 회귀 점검표](docs/review.md)를 확인해 주세요. 사용자 지시와 입력 순서는 `contract.json`에, 두 번째 조사자가 원본에서 독립적으로 확인한 위치는 `source-index.jsonl`에 기록합니다. 기존 회차를 유지하려면 `continue-case`를 사용해 주세요.
+
 [동등성 판정 기준](docs/equivalence.md)에 따라 증거 파일을 준비한 뒤, 검증할 PC 배포 파일의 경로를 지정해 주세요.
 
 ```console
@@ -145,6 +147,14 @@ python -m aegithalos verify ../case ../source.apk ../game/build/distributions/ga
 | `DECLARED_SCOPE_MATCH` | 제출한 범위에서 반복 실행 결과가 일치했습니다. 독립 검토자가 원본 목록과 관측 범위의 누락을 확인해야 합니다. |
 
 **두 기록이 일치해도 게임 전체가 검증되었다고 볼 수는 없습니다.** 원본에서 가능한 모든 동작과 그 결과를 확인하고, 누락이나 차이가 발견되면 횟수 제한 없이 수정과 재검증을 이어갑니다.
+
+### 5. 출고
+
+같은 빌드에서 연속으로 두 번 새 PC 기록을 확보하고 별도 담당자의 최종 검토를 받아 주세요. `release`는 검증한 파일을 새 경로로만 내보냅니다. 스킬을 사용하면 같은 지시와 빌드에 대한 증거 파일 및 설치된 훅 경로도 필요합니다.
+
+```console
+python -m aegithalos release ../case ../source.apk ../case/candidate.zip ../published/game.zip --trust-hook ../plugin/hooks/enforce_trustworthy_worker.py
+```
 
 ## 개발 및 테스트
 

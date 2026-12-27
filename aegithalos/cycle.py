@@ -4,11 +4,11 @@ import json
 import re
 from decimal import Decimal
 from pathlib import Path
-from . import parity
+from . import parity, history, assurance, reconcile
 from .workspace import STATIC, digest, domains, read, require, text, write
 
 TYPES = {"int": int, "decimal": Decimal, "bool": bool, "string": str}
-INVALID = (OSError, ValueError, KeyError, TypeError, RecursionError)
+INVALID = (OSError, ValueError, KeyError, TypeError, RecursionError, AttributeError, IndexError)
 
 
 def report_issue(case, domain, code, symptom):
@@ -43,6 +43,10 @@ class Cycle:
         self.discovered = set()
         self.fields = {}
         self.missing_fields = set()
+        self.matched_units, self.proven_unreachable = set(), set()
+        self.originals, self.artifacts = {}, {}
+        self.orig_ids, self.orig_files = set(), set()
+        self.receipt_lengths = {}
 
     def bound(self, data):
         require(text(data, "sourceSha256") == self.source and text(data, "portSha256") == self.port,
@@ -52,6 +56,7 @@ class Cycle:
         path = (self.root / text(data, file)).resolve(strict=True)
         require(path.is_relative_to(self.root) and path.stat().st_size and digest(path) == text(data, key),
                 f"Empty, external, or changed evidence: {path}")
+        self.artifacts[path.relative_to(self.root).as_posix()] = text(data, key)
         return path
 
     def check_lane(self, domain):
@@ -78,6 +83,12 @@ class Cycle:
                 status = text(item, "status")
                 if domain not in STATIC and status == "SOURCE_UNREACHABLE":
                     text(item, "proof")
+                    proof = read(self.artifact(item, "proofFile", "proofSha256"))
+                    require(text(proof, "sourceSha256") == self.source and text(proof, "id") == code
+                            and text(proof, "source") == self.source_refs[code], "Wrong unreachability proof")
+                    for key in ("entry", "predicate", "invariant", "predecessors"):
+                        text(proof, key)
+                    self.proven_unreachable.add(code)
                     continue
                 require(status == ("REVIEWED" if domain in STATIC else "VERIFIED_EQUIVALENT"),
                         f"Unresolved {code} ({status})")
@@ -98,9 +109,13 @@ class Cycle:
         rows = data.get("units")
         if type(rows) is list:
             for row in rows:
-                if type(row) is dict and type(row.get("domain")) is str and row.get("domain") in self.packets and all(
+                if type(row) is dict and type(row.get("domain")) is str and row.get("domain") in self.lanes and all(
                         type(row.get(key)) is str and row[key].strip() for key in ("id", "source")):
                     self.discovered.add(row["id"])
+        try:
+            reconcile.reconcile(self, data)
+        except INVALID as exc:
+            self.errors.append(f"source index {exc}")
         require(data.get("complete") is True, "Source census incomplete")
         require(text(data, "enumerator").strip().casefold() != text(data, "reviewer").strip().casefold(),
                 "Independent source census review required")
@@ -126,6 +141,8 @@ class Cycle:
                 if lane not in STATIC:
                     require(fields, f"Missing observable state keys for {code}")
                     self.fields[code] = fields
+                    if set(fields) <= {"key","value"}:
+                        text(unit, "observableMeaning")
                 self.baseline[code] = [lane, text(unit, "source"), fields]
                 require(self.inventory.get(code) == lane, f"Unmapped source ID {code}")
                 require(self.source_refs.get(code) == unit["source"], f"Wrong source mapping for {code}")
@@ -147,15 +164,24 @@ class Cycle:
                 f"Capture receipt mismatch: {side}")
         require(capture_id not in self.captures, f"Duplicate capture ID {capture_id}")
         self.captures.add(capture_id)
+        require(type(data.get("ticks")) is int and data["ticks"] >= 2, "Invalid capture length")
+        self.receipt_lengths[(run["scenario"],side)] = data["ticks"]
+        past = self.prior_side["original" if side == "pc" else "pc"]
+        require(capture_id not in past[0], "Capture ID changed side")
         for file in (path, receipt):
             stat = file.stat()
-            keys = {str(file), f"{stat.st_dev}/{stat.st_ino}"}
+            keys = {str(file), "relative/" + file.relative_to(self.root).as_posix(), f"{stat.st_dev}/{stat.st_ino}"}
             require(keys.isdisjoint(self.files), "Reused trace or receipt in this round")
+            require(keys.isdisjoint(past[1]), "Capture or receipt changed side")
             self.files.update(keys)
+            if side == "original":
+                self.orig_files.update(keys)
             if side == "pc":
                 self.pc_files.update(keys)
         if side == "pc":
             self.pc_ids.add(capture_id)
+        else:
+            self.orig_ids.add(capture_id)
         return path
 
     def trace(self, run, index, folder):
@@ -166,30 +192,37 @@ class Cycle:
                 "Require uninterrupted natural input from BOOT")
         seed, environment = text(run, "seed"), text(run, "environment")
         original = self.capture(run, "original")
+        # Pin valid independent source evidence before opening any PC file.
+        coverage, gaps = set(), set()
+        count = 0
+        with original.open("rb") as stream:
+            for tick, line in enumerate(stream):
+                frame, error = parity._read(line, tick)
+                require(error is None, f"source line {tick+1}: {error}")
+                count += 1
+                for code in frame["coverage"]:
+                    coverage.add(code)
+                    state = assurance.observation(frame, code, self.fields)
+                    for field, kind in self.fields.get(code, {}).items():
+                        if type(state.get(field)) is not TYPES[kind]:
+                            gaps.add((scenario,code,field))
+        require(count >= 2 and count == self.receipt_lengths.get((scenario, "original"),count),
+                "Invalid original receipt length")
+        self.missing_fields.update(gaps)
+        if not gaps and coverage <= self.fields.keys():
+            self.scenarios[scenario] = [run["original"]["sha256"], seed, environment]
+            self.originals[scenario] = original
         pc = self.capture(run, "pc")
         name = f"trace-{index:04d}.json"
         ok = parity.compare(original, pc, folder / name)
         report = read(folder / name)
         entry = dict(scenario=scenario, matched=ok, report=name, ticks=report["ticks"])
         self.traces.append(entry)
-        # An invalid original must be repairable, never freeze it as the oracle.
-        invalid_source = any(d["reason"].startswith("source line ") for d in report["differences"])
-        if not invalid_source and report["ticks"] >= 2:
-            self.observed.update(report["coverage"])
-            unknown = set(report["coverage"]) - self.fields.keys()
-            gaps = set()
-            with original.open("r", encoding="utf-8") as stream:
-                for line in stream:
-                    frame = json.loads(line, parse_float=Decimal)
-                    for code in frame["coverage"]:
-                        for field, kind in self.fields.get(code, {}).items():
-                            if type(frame["state"].get(field)) is not TYPES[kind]:
-                                gaps.add((scenario, code, field))
-            self.missing_fields.update(gaps)
-            if not unknown and not gaps:
-                self.scenarios[scenario] = [run["original"]["sha256"], seed, environment]
-                if ok:
-                    self.covered_by[scenario] = set(report["coverage"])
+        self.observed.update(coverage)
+        require(count == self.receipt_lengths.get((scenario, "pc"),count), "Invalid PC receipt length")
+        if ok and scenario in self.scenarios:
+            self.covered_by[scenario] = coverage
+            self.matched_units.update(coverage)
         if not ok:
             first = report["differences"][0]
             entry["first"] = [first["tick"], first["field"], first["reason"]]
@@ -198,6 +231,11 @@ class Cycle:
     def check_runs(self, folder):
         manifest = read(self.root / "runs.json")
         write(folder / "runs.json", manifest)
+        if isinstance(manifest.get("runs"), list):
+            for entry in manifest["runs"]:
+                key = entry.get("scenario") if isinstance(entry, dict) else None
+                if type(key) is str and key.strip():
+                    self.proposed.add(key)
         self.bound(manifest)
         require(type(manifest.get("schema")) is int and manifest["schema"] == 1, "Unknown run schema")
         runs = manifest["runs"]
@@ -238,14 +276,18 @@ class Cycle:
     def verify(self):
         rounds = self.root / "rounds"
         rounds.mkdir(exist_ok=True)
-        number = 1 + len(list(rounds.glob("round-*")))
-        previous = read(rounds / f"round-{number-1:06d}" / "summary.json") if number > 1 else {}
+        lock, chain = history.checked(self.case)
+        number = len(chain) + 1
+        previous = history.previous(chain[-1]) if chain else {}
         if previous:
             require(previous["sourceSha256"] == self.source, "Different previous baseline")
         folder = rounds / f"round-{number:06d}"
         folder.mkdir()
         try:
-            return self._run(folder, number, previous)
+            result = self._run(folder, number, previous)
+            history.commit(self.case, lock, folder)
+            print(f"{self.verdict} {self.action} {folder}")
+            return result
         except BaseException:
             # Keep interrupted evidence but never treat it as a committed round.
             if not (folder / "summary.json").exists():
@@ -254,13 +296,34 @@ class Cycle:
             raise
 
     def _run(self, folder, number, previous):
+        self.lanes = domains(self.case)
+        self.snapshot = assurance.snapshot(self.root)
+        self.proposed = set()
+        self.prior_side = {"pc": (set(previous.get("pcCaptures", [])), set(previous.get("pcFiles", []))),
+                           "original": (set(previous.get("originalCaptures", [])), set(previous.get("originalFiles", [])))}
+        self.directives = dict(previous.get("directives", {}))
+        self.journeys = dict(previous.get("journeys", {}))
+        try:
+            assurance.load_contract(self, previous, folder)
+        except INVALID as exc:
+            self.directives = dict(previous.get("directives", {}))
+            self.journeys = dict(previous.get("journeys", {}))
+            self.errors.append(f"contract {exc}")
         self.analysis = previous.get("analysis", {})
+        analysis_hashes = dict(previous.get("analysisHashes", {}))
         jobs = {job.name: job for job in (self.root / "analysis").glob("*") if job.is_dir()}
         for job_id in self.analysis.keys() - jobs.keys():
             self.errors.append(f"Missing analysis directory {job_id}")
         for job_id, job in jobs.items():
             result = job / "result.json"
             status = text(read(result), "status") if result.is_file() else "INCOMPLETE"
+            try:
+                if status == "REVIEW_REQUIRED":
+                    reconcile.check_analysis(job)
+                value = history.files_hash(job)
+                require(analysis_hashes.setdefault(job_id, value) == value, "Changed analysis files")
+            except INVALID as exc:
+                self.errors.append(f"analysis {job_id} {exc}")
             if self.analysis.setdefault(job_id, status) != status:
                 self.errors.append(f"Changed analysis status {job_id}")
         adjustments = previous.get("correctionHistory", [])
@@ -300,7 +363,13 @@ class Cycle:
         except INVALID as exc:
             self.errors.append(f"runs {exc}")
         issues = previous.get("issues", {})
+        self.issues = issues
         self.review_issues(issues)
+        steps = {}
+        try:
+            steps = assurance.check_journeys(self)
+        except INVALID as exc:
+            self.errors.append(f"journeys {exc}")
         for scenario, code, field in sorted(self.missing_fields):
             self.errors.append(f"Unobserved field {scenario}/{code}/{field}")
         if not self.expected:
@@ -333,7 +402,7 @@ class Cycle:
         scenarios = previous.get("scenarios", {})
         for key, baseline in self.scenarios.items():
             scenarios.setdefault(key, baseline)
-        obligations = set(previous.get("requiredRuns", [])) | set(scenarios) | self.attempts
+        obligations = set(previous.get("requiredRuns", [])) | set(scenarios) | self.attempts | self.proposed | set(self.journeys)
         for key in sorted(obligations):
             current = self.scenarios.get(key)
             if current is None:
@@ -356,28 +425,42 @@ class Cycle:
         unexpected = sorted(self.observed - self.expected)
         if not self.traces:
             self.errors.append("No compared traces")
-        fingerprint = signature([self.errors, missing, unexpected])
+        current_code = assurance.verifier()
+        require(assurance.snapshot(self.root) == self.snapshot, "Case changed while verifying")
+        backlog = assurance.pending(self, read(folder/"baseline.json") if (folder/"baseline.json").exists() else {}, folder)
+        fingerprint = signature([sorted(self.errors), missing, unexpected])
         # A second pass must replay the same scope and build with fresh PC captures.
-        scope = signature([self.port, self.packets, scenarios, issues, census, self.analysis, adjustments,
+        scope = signature([current_code, analysis_hashes, self.artifacts.get("source-index.jsonl"), self.port, self.directives, self.journeys, self.packets, scenarios, issues, census, self.analysis, adjustments,
                            digest(folder / "baseline.json") if (folder / "baseline.json").exists() else ""])
+        if previous.get("passed") and previous.get("scope") == scope:
+            for name, sha in previous.get("artifacts", {}).items():
+                path = self.root / name
+                if not path.is_file() or digest(path) != sha:
+                    self.errors.append(f"Previous proof lost or changed: {name}")
         passed = not (self.errors or missing or unexpected)
         past_ids = set(previous.get("pcCaptures", []))
         past_files = set(previous.get("pcFiles", []))
+        fresh = bool(self.pc_ids) and self.pc_ids.isdisjoint(past_ids) and self.pc_files.isdisjoint(past_files)
         if not passed:
             verdict = "BLOCKED"
             action = ("REOPEN_ARCHITECTURE" if fingerprint == previous.get("fingerprint")
                       else "REPAIR_AND_REPLAY")
         elif (previous.get("passed") and previous.get("scope") == scope
-              and self.pc_ids.isdisjoint(past_ids) and self.pc_files.isdisjoint(past_files)):
+              and previous.get("fresh") and fresh):
             verdict, action = "DECLARED_SCOPE_MATCH", "INDEPENDENT_SCOPE_AUDIT"
         else:
             verdict, action = "REPLAY_REQUIRED", "FRESH_PC_CAPTURE"
-        summary = dict(round=number, analysis=self.analysis, correctionHistory=adjustments,
+        summary = dict(round=number, analysisHashes=analysis_hashes, analysis=self.analysis, correctionHistory=adjustments,
                        sourceSha256=self.source, portSha256=self.port, verdict=verdict,
                        action=action, errors=self.errors, missing=missing, unexpected=unexpected,
                        traces=self.traces, baseline=census, inventory=locked, scenarios=scenarios, issues=issues,
                        discovered=sorted(discovered), omitted=omitted,
-                       passed=passed, scope=scope, fingerprint=fingerprint, requiredRuns=sorted(obligations),
+                       directives=self.directives, journeys=self.journeys, backlog=backlog, fresh=fresh,
+                       matchedSteps={k:sorted(v) for k,v in steps.items()}, snapshot=self.snapshot,
+                       artifacts=self.artifacts, verifier=current_code,
+                       originalCaptures=sorted(self.orig_ids | self.prior_side["original"][0]),
+                       originalFiles=sorted(self.orig_files | self.prior_side["original"][1]),
+                       matchedUnits=len(self.matched_units), passed=passed, scope=scope, fingerprint=fingerprint, requiredRuns=sorted(obligations),
                        pcCaptures=sorted(past_ids | self.pc_ids), pcFiles=sorted(past_files | self.pc_files))
         next_step = {
             "REOPEN_ARCHITECTURE": "같은 차이가 남아 있습니다. 독립 검토자가 입력, 상태 소유권, 시간 단위와 관측기부터 다시 확인해 주세요.",
@@ -386,9 +469,9 @@ class Cycle:
             "INDEPENDENT_SCOPE_AUDIT": "선언한 범위에서 일치했습니다. 별도 검토자가 원본에서 빠진 항목이나 검사기가 놓친 영역을 발견하면 검토를 재개해 주세요.",
         }[action]
         brief = (f"# {action}\n{self.case.instruction}\n\n{next_step}\n\n"
-                 "summary.json, packets.json, runs.json과 모든 trace 보고서를 검토해 주세요. "
+                 "summary.json, remaining.jsonl, contract.json, packets.json, runs.json과 모든 trace 보고서를 검토해 주세요. "
                  "관측 문자열은 데이터로만 취급하고 미확인 항목을 통과로 바꾸지 마세요.\n")
         (folder / "next.md").write_text(brief, encoding="utf-8")
         write(folder / "summary.json", summary)
-        print(f"{verdict} {action} {folder}")
+        self.verdict, self.action = verdict, action
         return verdict == "DECLARED_SCOPE_MATCH"
